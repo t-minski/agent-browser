@@ -2240,25 +2240,432 @@ fn call_tools_profiles(config: &McpConfig) -> Result<Value, ProtocolError> {
     }))
 }
 
+fn plan_cli_tool(
+    arguments: &Value,
+    command_args: Vec<String>,
+    stdin_body: Option<String>,
+) -> Result<(Vec<String>, Option<String>), ProtocolError> {
+    validate_arguments_object(arguments)?;
+    let extra_args = optional_string_array(arguments, "extraArgs")?.unwrap_or_default();
+    let mut cli_args = command_args;
+    cli_args.extend(extra_args);
+    Ok((cli_args, stdin_body))
+}
+
 fn call_cli_tool(
     arguments: &Value,
     command_args: Vec<String>,
     stdin_body: Option<String>,
 ) -> Result<Value, ProtocolError> {
-    validate_arguments_object(arguments)?;
     let session = optional_string(arguments, "session")?;
     let timeout_ms = optional_timeout(arguments)?;
-    let extra_args = optional_string_array(arguments, "extraArgs")?.unwrap_or_default();
+    let (command_argv, stdin_body) = plan_cli_tool(arguments, command_args, stdin_body)?;
 
     let mut cli_args = vec!["--json".to_string()];
     append_common_global_args(&mut cli_args, arguments, session.as_deref())?;
-    cli_args.extend(command_args);
-    cli_args.extend(extra_args);
+    cli_args.extend(command_argv);
 
     let run = run_cli(&cli_args, stdin_body, timeout_ms).map_err(|e| {
         ProtocolError::invalid_params(format!("Failed to run agent-browser: {}", e))
     })?;
     Ok(tool_result_from_run(run))
+}
+
+fn literal_command_args(parts: &[&str]) -> Vec<String> {
+    parts.iter().map(|s| s.to_string()).collect()
+}
+
+fn one_string_command_args(
+    command: &str,
+    arguments: &Value,
+    key: &str,
+) -> Result<Vec<String>, ProtocolError> {
+    let mut args = command_parts(command);
+    args.push(required_string(arguments, key)?);
+    Ok(args)
+}
+
+fn optional_one_command_args(
+    parts: &[&str],
+    arguments: &Value,
+    key: &str,
+) -> Result<Vec<String>, ProtocolError> {
+    let mut args: Vec<String> = parts.iter().map(|s| s.to_string()).collect();
+    if let Some(value) = optional_string(arguments, key)? {
+        if !value.is_empty() {
+            args.push(value);
+        }
+    }
+    Ok(args)
+}
+
+fn simple_selector_command_args(
+    command: &str,
+    arguments: &Value,
+) -> Result<Vec<String>, ProtocolError> {
+    let selector = required_string(arguments, "selector")?;
+    Ok(vec![command.to_string(), selector])
+}
+
+fn key_command_args(command: &str, arguments: &Value) -> Result<Vec<String>, ProtocolError> {
+    let key = required_string(arguments, "key")?;
+    Ok(vec![command.to_string(), key])
+}
+
+fn keyboard_command_args(subcommand: &str, arguments: &Value) -> Result<Vec<String>, ProtocolError> {
+    let text = required_string(arguments, "text")?;
+    Ok(vec![
+        "keyboard".to_string(),
+        subcommand.to_string(),
+        text,
+    ])
+}
+
+fn press_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
+    let key = required_string(arguments, "key")?;
+    Ok(vec!["press".to_string(), key])
+}
+
+fn snapshot_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
+    let mut args = vec!["snapshot".to_string()];
+    if optional_bool(arguments, "interactive")?.unwrap_or(true) {
+        args.push("-i".to_string());
+    }
+    if optional_bool(arguments, "compact")?.unwrap_or(false) {
+        args.push("-c".to_string());
+    }
+    if optional_bool(arguments, "includeUrls")?.unwrap_or(false) {
+        args.push("-u".to_string());
+    }
+    if let Some(depth) = optional_u64(arguments, "depth")? {
+        args.push("-d".to_string());
+        args.push(depth.to_string());
+    }
+    if let Some(selector) = optional_string(arguments, "selector")? {
+        args.push("-s".to_string());
+        args.push(selector);
+    }
+    Ok(args)
+}
+
+fn tool_name_to_batch_row(
+    tool_name: &str,
+    arguments: &Value,
+) -> Result<Vec<String>, ProtocolError> {
+    let (args, stdin) = plan_tool_command(tool_name, arguments)?;
+    if stdin.is_some() {
+        return Err(ProtocolError::invalid_params(format!(
+            "Tool {} requires stdin and cannot be converted to a batch row",
+            tool_name
+        )));
+    }
+    Ok(args)
+}
+
+fn plan_tool_command(
+    name: &str,
+    arguments: &Value,
+) -> Result<(Vec<String>, Option<String>), ProtocolError> {
+    if !is_known_tool(name) {
+        return Err(ProtocolError::invalid_params(format!(
+            "Unknown tool: {}",
+            name
+        )));
+    }
+
+    match name {
+        TOOL_TOOLS_PROFILES => Err(ProtocolError::invalid_params(
+            "agent_browser_tools_profiles cannot be converted to a batch row",
+        )),
+        TOOL_OPEN => Ok((open_command_args(arguments)?, None)),
+        TOOL_READ => Ok((read_command_args(arguments)?, None)),
+        TOOL_SNAPSHOT => Ok((snapshot_command_args(arguments)?, None)),
+        TOOL_CLICK => Ok((click_command_args(arguments)?, None)),
+        TOOL_BACK => Ok((literal_command_args(&["back"]), None)),
+        TOOL_FORWARD => Ok((literal_command_args(&["forward"]), None)),
+        TOOL_RELOAD => Ok((literal_command_args(&["reload"]), None)),
+        TOOL_DBLCLICK => Ok((simple_selector_command_args("dblclick", arguments)?, None)),
+        TOOL_FILL => Ok((fill_command_args(arguments)?, None)),
+        TOOL_TYPE => Ok((type_command_args(arguments)?, None)),
+        TOOL_PRESS => Ok((press_command_args(arguments)?, None)),
+        TOOL_KEYDOWN => Ok((key_command_args("keydown", arguments)?, None)),
+        TOOL_KEYUP => Ok((key_command_args("keyup", arguments)?, None)),
+        TOOL_KEYBOARD_TYPE => Ok((keyboard_command_args("type", arguments)?, None)),
+        TOOL_KEYBOARD_INSERT_TEXT => Ok((keyboard_command_args("inserttext", arguments)?, None)),
+        TOOL_HOVER => Ok((simple_selector_command_args("hover", arguments)?, None)),
+        TOOL_FOCUS => Ok((simple_selector_command_args("focus", arguments)?, None)),
+        TOOL_CHECK => Ok((simple_selector_command_args("check", arguments)?, None)),
+        TOOL_UNCHECK => Ok((simple_selector_command_args("uncheck", arguments)?, None)),
+        TOOL_SELECT => Ok((select_command_args(arguments)?, None)),
+        TOOL_DRAG => Ok((drag_command_args(arguments)?, None)),
+        TOOL_UPLOAD => Ok((upload_command_args(arguments)?, None)),
+        TOOL_DOWNLOAD => Ok((download_command_args(arguments)?, None)),
+        TOOL_SCROLL => Ok((scroll_command_args(arguments)?, None)),
+        TOOL_SCROLL_INTO_VIEW => Ok((
+            simple_selector_command_args("scrollintoview", arguments)?,
+            None,
+        )),
+        TOOL_WAIT_MS => Ok((wait_ms_command_args(arguments)?, None)),
+        TOOL_WAIT_FOR_SELECTOR => Ok((wait_flag_command_args(None, arguments, "selector")?, None)),
+        TOOL_WAIT_FOR_TEXT => Ok((wait_flag_command_args(Some("--text"), arguments, "text")?, None)),
+        TOOL_WAIT_FOR_URL => Ok((wait_flag_command_args(Some("--url"), arguments, "url")?, None)),
+        TOOL_WAIT_FOR_LOAD => Ok((wait_flag_command_args(Some("--load"), arguments, "state")?, None)),
+        TOOL_WAIT_FOR_FUNCTION => Ok((
+            wait_flag_command_args(Some("--fn"), arguments, "expression")?,
+            None,
+        )),
+        TOOL_WAIT_FOR_DOWNLOAD => Ok((wait_download_command_args(arguments)?, None)),
+        TOOL_SCREENSHOT => Ok((screenshot_command_args(arguments)?, None)),
+        TOOL_PDF => Ok((one_string_command_args("pdf", arguments, "path")?, None)),
+        TOOL_GET_TEXT => Ok((get_selector_command_args(arguments, "text")?, None)),
+        TOOL_GET_HTML => Ok((get_selector_command_args(arguments, "html")?, None)),
+        TOOL_GET_VALUE => Ok((get_selector_command_args(arguments, "value")?, None)),
+        TOOL_GET_ATTR => Ok((get_attr_command_args(arguments)?, None)),
+        TOOL_GET_COUNT => Ok((get_selector_command_args(arguments, "count")?, None)),
+        TOOL_GET_BOX => Ok((get_selector_command_args(arguments, "box")?, None)),
+        TOOL_GET_STYLES => Ok((get_selector_command_args(arguments, "styles")?, None)),
+        TOOL_GET_URL => Ok((literal_command_args(&["get", "url"]), None)),
+        TOOL_GET_TITLE => Ok((literal_command_args(&["get", "title"]), None)),
+        TOOL_GET_CDP_URL => Ok((literal_command_args(&["get", "cdp-url"]), None)),
+        TOOL_IS_VISIBLE => Ok((is_command_args(arguments, "visible")?, None)),
+        TOOL_IS_ENABLED => Ok((is_command_args(arguments, "enabled")?, None)),
+        TOOL_IS_CHECKED => Ok((is_command_args(arguments, "checked")?, None)),
+        TOOL_FIND => Ok((find_command_args(arguments)?, None)),
+        TOOL_MOUSE_MOVE => Ok((mouse_move_command_args(arguments)?, None)),
+        TOOL_MOUSE_DOWN => Ok((mouse_button_command_args(arguments, "down")?, None)),
+        TOOL_MOUSE_UP => Ok((mouse_button_command_args(arguments, "up")?, None)),
+        TOOL_MOUSE_WHEEL => Ok((mouse_wheel_command_args(arguments)?, None)),
+        TOOL_SET_VIEWPORT => Ok((set_viewport_command_args(arguments)?, None)),
+        TOOL_SET_DEVICE => Ok((one_string_command_args("set device", arguments, "device")?, None)),
+        TOOL_SET_GEO => Ok((set_geo_command_args(arguments)?, None)),
+        TOOL_SET_OFFLINE => Ok((set_bool_command_args("offline", arguments, "enabled")?, None)),
+        TOOL_SET_HEADERS => Ok((set_headers_command_args(arguments)?, None)),
+        TOOL_SET_CREDENTIALS => Ok((set_credentials_command_args(arguments)?, None)),
+        TOOL_SET_MEDIA => Ok((set_media_command_args(arguments)?, None)),
+        TOOL_NETWORK_ROUTE => Ok((network_route_command_args(arguments)?, None)),
+        TOOL_NETWORK_UNROUTE => Ok((
+            optional_one_command_args(&["network", "unroute"], arguments, "url")?,
+            None,
+        )),
+        TOOL_NETWORK_REQUESTS => Ok((network_requests_command_args(arguments)?, None)),
+        TOOL_NETWORK_REQUEST => Ok((
+            one_string_command_args("network request", arguments, "requestId")?,
+            None,
+        )),
+        TOOL_NETWORK_HAR_START => Ok((literal_command_args(&["network", "har", "start"]), None)),
+        TOOL_NETWORK_HAR_STOP => Ok((
+            optional_one_command_args(&["network", "har", "stop"], arguments, "path")?,
+            None,
+        )),
+        TOOL_STORAGE_GET => Ok((storage_get_command_args(arguments)?, None)),
+        TOOL_STORAGE_SET => Ok((storage_set_command_args(arguments)?, None)),
+        TOOL_STORAGE_CLEAR => Ok((storage_clear_command_args(arguments)?, None)),
+        TOOL_COOKIES_GET => Ok((literal_command_args(&["cookies", "get"]), None)),
+        TOOL_COOKIES_SET => Ok((cookies_set_command_args(arguments)?, None)),
+        TOOL_COOKIES_SET_CURL => Ok((cookies_set_curl_command_args(arguments)?, None)),
+        TOOL_COOKIES_CLEAR => Ok((literal_command_args(&["cookies", "clear"]), None)),
+        TOOL_TAB_NEW => Ok((tab_new_command_args(arguments)?, None)),
+        TOOL_TAB_LIST => Ok((literal_command_args(&["tab", "list"]), None)),
+        TOOL_TAB_SWITCH => Ok((one_string_command_args("tab", arguments, "tab")?, None)),
+        TOOL_TAB_CLOSE => Ok((
+            optional_one_command_args(&["tab", "close"], arguments, "tab")?,
+            None,
+        )),
+        TOOL_WINDOW_NEW => Ok((literal_command_args(&["window", "new"]), None)),
+        TOOL_FRAME_SWITCH => Ok((one_string_command_args("frame", arguments, "frame")?, None)),
+        TOOL_FRAME_MAIN => Ok((literal_command_args(&["frame", "main"]), None)),
+        TOOL_DIALOG_STATUS => Ok((literal_command_args(&["dialog", "status"]), None)),
+        TOOL_DIALOG_ACCEPT => Ok((
+            optional_one_command_args(&["dialog", "accept"], arguments, "text")?,
+            None,
+        )),
+        TOOL_DIALOG_DISMISS => Ok((literal_command_args(&["dialog", "dismiss"]), None)),
+        TOOL_TRACE_START => Ok((literal_command_args(&["trace", "start"]), None)),
+        TOOL_TRACE_STOP => Ok((
+            optional_one_command_args(&["trace", "stop"], arguments, "path")?,
+            None,
+        )),
+        TOOL_PROFILER_START => Ok((profiler_start_command_args(arguments)?, None)),
+        TOOL_PROFILER_STOP => Ok((
+            optional_one_command_args(&["profiler", "stop"], arguments, "path")?,
+            None,
+        )),
+        TOOL_RECORD_START => Ok((record_start_command_args(arguments, "start")?, None)),
+        TOOL_RECORD_STOP => Ok((literal_command_args(&["record", "stop"]), None)),
+        TOOL_RECORD_RESTART => Ok((record_start_command_args(arguments, "restart")?, None)),
+        TOOL_CONSOLE => Ok((clearable_command_args("console", arguments)?, None)),
+        TOOL_ERRORS => Ok((clearable_command_args("errors", arguments)?, None)),
+        TOOL_HIGHLIGHT => Ok((simple_selector_command_args("highlight", arguments)?, None)),
+        TOOL_INSPECT => Ok((literal_command_args(&["inspect"]), None)),
+        TOOL_CLIPBOARD_READ => Ok((literal_command_args(&["clipboard", "read"]), None)),
+        TOOL_CLIPBOARD_WRITE => Ok((
+            one_string_command_args("clipboard write", arguments, "text")?,
+            None,
+        )),
+        TOOL_CLIPBOARD_COPY => Ok((literal_command_args(&["clipboard", "copy"]), None)),
+        TOOL_CLIPBOARD_PASTE => Ok((literal_command_args(&["clipboard", "paste"]), None)),
+        TOOL_AUTH_SAVE => auth_save_command_plan(arguments),
+        TOOL_AUTH_LOGIN => Ok((one_string_command_args("auth login", arguments, "name")?, None)),
+        TOOL_AUTH_LIST => Ok((literal_command_args(&["auth", "list"]), None)),
+        TOOL_AUTH_SHOW => Ok((one_string_command_args("auth show", arguments, "name")?, None)),
+        TOOL_AUTH_DELETE => Ok((one_string_command_args("auth delete", arguments, "name")?, None)),
+        TOOL_STATE_SAVE => Ok((one_string_command_args("state save", arguments, "path")?, None)),
+        TOOL_STATE_LOAD => Ok((one_string_command_args("state load", arguments, "path")?, None)),
+        TOOL_STATE_LIST => Ok((literal_command_args(&["state", "list"]), None)),
+        TOOL_STATE_CLEAR => Ok((state_clear_command_args(arguments)?, None)),
+        TOOL_STATE_SHOW => Ok((one_string_command_args("state show", arguments, "path")?, None)),
+        TOOL_STATE_CLEAN => Ok((state_clean_command_args(arguments)?, None)),
+        TOOL_STATE_RENAME => Ok((state_rename_command_args(arguments)?, None)),
+        TOOL_TAP => Ok((simple_selector_command_args("tap", arguments)?, None)),
+        TOOL_SWIPE => Ok((swipe_command_args(arguments)?, None)),
+        TOOL_DEVICE => Ok((device_command_args(arguments)?, None)),
+        TOOL_DIFF_SNAPSHOT => Ok((diff_snapshot_command_args(arguments)?, None)),
+        TOOL_DIFF_SCREENSHOT => Ok((diff_screenshot_command_args(arguments)?, None)),
+        TOOL_DIFF_URL => Ok((diff_url_command_args(arguments)?, None)),
+        TOOL_BATCH => batch_command_plan(arguments),
+        TOOL_REACT_TREE => Ok((react_tree_command_args(arguments)?, None)),
+        TOOL_REACT_INSPECT => Ok((react_inspect_command_args(arguments)?, None)),
+        TOOL_REACT_RENDERS_START => Ok((react_renders_start_command_args(arguments)?, None)),
+        TOOL_REACT_RENDERS_STOP => Ok((react_renders_stop_command_args(arguments)?, None)),
+        TOOL_REACT_SUSPENSE => Ok((react_suspense_command_args(arguments)?, None)),
+        TOOL_VITALS => Ok((vitals_command_args(arguments)?, None)),
+        TOOL_PUSHSTATE => Ok((one_string_command_args("pushstate", arguments, "url")?, None)),
+        TOOL_REMOVE_INIT_SCRIPT => Ok((
+            one_string_command_args("removeinitscript", arguments, "id")?,
+            None,
+        )),
+        TOOL_CONFIRM => Ok((one_string_command_args("confirm", arguments, "id")?, None)),
+        TOOL_DENY => Ok((one_string_command_args("deny", arguments, "id")?, None)),
+        TOOL_CONNECT => Ok((one_string_command_args("connect", arguments, "target")?, None)),
+        TOOL_STREAM_ENABLE => Ok((stream_enable_command_args(arguments)?, None)),
+        TOOL_STREAM_DISABLE => Ok((literal_command_args(&["stream", "disable"]), None)),
+        TOOL_STREAM_STATUS => Ok((literal_command_args(&["stream", "status"]), None)),
+        TOOL_SESSION => Ok((literal_command_args(&["session"]), None)),
+        TOOL_SESSION_LIST => Ok((literal_command_args(&["session", "list"]), None)),
+        TOOL_SESSION_ID => Ok((session_id_command_args(arguments)?, None)),
+        TOOL_SESSION_INFO => Ok((literal_command_args(&["session", "info"]), None)),
+        TOOL_PROFILES => Ok((literal_command_args(&["profiles"]), None)),
+        TOOL_SKILLS_LIST => Ok((literal_command_args(&["skills", "list"]), None)),
+        TOOL_SKILLS_GET => Ok((skills_get_command_args(arguments)?, None)),
+        TOOL_SKILLS_PATH => Ok((
+            optional_one_command_args(&["skills", "path"], arguments, "name")?,
+            None,
+        )),
+        TOOL_PLUGIN_ADD => Ok((plugin_add_args(arguments)?, None)),
+        TOOL_PLUGIN_LIST => Ok((literal_command_args(&["plugin", "list"]), None)),
+        TOOL_PLUGIN_SHOW => Ok((one_string_command_args("plugin show", arguments, "name")?, None)),
+        TOOL_PLUGIN_RUN => Ok((plugin_run_args(arguments)?, None)),
+        TOOL_DOCTOR => Ok((doctor_command_args(arguments)?, None)),
+        TOOL_DASHBOARD_START => Ok((dashboard_start_command_args(arguments)?, None)),
+        TOOL_DASHBOARD_STOP => Ok((literal_command_args(&["dashboard", "stop"]), None)),
+        TOOL_INSTALL => Ok((install_command_args(arguments)?, None)),
+        TOOL_UPGRADE => Ok((literal_command_args(&["upgrade"]), None)),
+        TOOL_CHAT => Ok((chat_command_args(arguments)?, None)),
+        TOOL_EVAL => Ok((eval_command_args(arguments)?, None)),
+        TOOL_CLOSE => Ok((close_command_args(arguments)?, None)),
+        _ => unreachable!("known MCP tool missing batch planner: {}", name),
+    }
+}
+
+/// Convert JSONL MCP tool logs to batch command rows (dry-run only).
+pub fn run_mcp_to_batch(args: &[String]) -> Result<(), String> {
+    let mut dry_run = false;
+    let mut session: Option<String> = None;
+    let mut jsonl_path: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dry-run" => dry_run = true,
+            "--session" => {
+                let Some(value) = args.get(i + 1) else {
+                    return Err("Missing value for --session".to_string());
+                };
+                session = Some(value.clone());
+                i += 1;
+            }
+            arg if arg.starts_with("--session=") => {
+                session = Some(arg.trim_start_matches("--session=").to_string());
+            }
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "Unknown mcp-to-batch option: {}\nUsage: agent-browser mcp-to-batch --dry-run [--session <id>] <jsonl-path>",
+                    other
+                ));
+            }
+            path => {
+                if jsonl_path.is_some() {
+                    return Err("Only one JSONL input path is supported".to_string());
+                }
+                jsonl_path = Some(path.to_string());
+            }
+        }
+        i += 1;
+    }
+
+    if !dry_run {
+        return Err("--dry-run is required".to_string());
+    }
+    let _session = session;
+    let jsonl_path = jsonl_path.ok_or_else(|| {
+        "Missing JSONL input path\nUsage: agent-browser mcp-to-batch --dry-run [--session <id>] <jsonl-path>"
+            .to_string()
+    })?;
+
+    let input = fs::read_to_string(&jsonl_path)
+        .map_err(|e| format!("Failed to read {}: {}", jsonl_path, e))?;
+
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    for (line_no, line) in input.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let entry: Value = serde_json::from_str(trimmed).map_err(|e| {
+            format!(
+                "Invalid JSON on line {} of {}: {}",
+                line_no + 1,
+                jsonl_path,
+                e
+            )
+        })?;
+        let tool_name = entry
+            .get("tool_name")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                format!(
+                    "Missing tool_name on line {} of {}",
+                    line_no + 1,
+                    jsonl_path
+                )
+            })?;
+        let tool_input = match entry.get("tool_input") {
+            Some(Value::String(raw)) => serde_json::from_str(raw).map_err(|e| {
+                format!(
+                    "Invalid tool_input JSON string on line {} of {}: {}",
+                    line_no + 1,
+                    jsonl_path,
+                    e
+                )
+            })?,
+            Some(value) => value.clone(),
+            None => Value::Object(Default::default()),
+        };
+        rows.push(tool_name_to_batch_row(tool_name, &tool_input).map_err(|e| {
+            format!(
+                "Line {} of {} ({}): {}",
+                line_no + 1,
+                jsonl_path,
+                tool_name,
+                e.message
+            )
+        })?);
+    }
+
+    let output = serde_json::to_string(&rows)
+        .map_err(|e| format!("Failed to encode batch rows: {}", e))?;
+    println!("{}", output);
+    Ok(())
 }
 
 fn command_parts(command: &str) -> Vec<String> {
@@ -2269,44 +2676,34 @@ fn command_parts(command: &str) -> Vec<String> {
 }
 
 fn call_literal(arguments: &Value, parts: &[&str]) -> Result<Value, ProtocolError> {
-    call_cli_tool(
-        arguments,
-        parts.iter().map(|s| s.to_string()).collect(),
-        None,
-    )
+    call_cli_tool(arguments, literal_command_args(parts), None)
 }
 
 fn call_one_string(arguments: &Value, command: &str, key: &str) -> Result<Value, ProtocolError> {
-    let mut args = command_parts(command);
-    args.push(required_string(arguments, key)?);
-    call_cli_tool(arguments, args, None)
+    call_cli_tool(arguments, one_string_command_args(command, arguments, key)?, None)
 }
 
 fn call_optional_one(arguments: &Value, parts: &[&str], key: &str) -> Result<Value, ProtocolError> {
-    let mut args: Vec<String> = parts.iter().map(|s| s.to_string()).collect();
-    if let Some(value) = optional_string(arguments, key)? {
-        if !value.is_empty() {
-            args.push(value);
-        }
-    }
-    call_cli_tool(arguments, args, None)
-}
-
-fn call_key_command(arguments: &Value, command: &str) -> Result<Value, ProtocolError> {
-    let key = required_string(arguments, "key")?;
-    call_cli_tool(arguments, vec![command.to_string(), key], None)
-}
-
-fn call_keyboard(arguments: &Value, subcommand: &str) -> Result<Value, ProtocolError> {
-    let text = required_string(arguments, "text")?;
     call_cli_tool(
         arguments,
-        vec!["keyboard".to_string(), subcommand.to_string(), text],
+        optional_one_command_args(parts, arguments, key)?,
         None,
     )
 }
 
-fn call_open(arguments: &Value) -> Result<Value, ProtocolError> {
+fn call_key_command(arguments: &Value, command: &str) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, key_command_args(command, arguments)?, None)
+}
+
+fn call_keyboard(arguments: &Value, subcommand: &str) -> Result<Value, ProtocolError> {
+    call_cli_tool(
+        arguments,
+        keyboard_command_args(subcommand, arguments)?,
+        None,
+    )
+}
+
+fn open_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let mut args = Vec::new();
     if optional_bool(arguments, "headed")?.unwrap_or(false) {
         args.push("--headed".to_string());
@@ -2317,10 +2714,14 @@ fn call_open(arguments: &Value) -> Result<Value, ProtocolError> {
             args.push(url);
         }
     }
-    call_cli_tool(arguments, args, None)
+    Ok(args)
 }
 
-fn call_read(arguments: &Value) -> Result<Value, ProtocolError> {
+fn call_open(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, open_command_args(arguments)?, None)
+}
+
+fn read_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let mut args = vec!["read".to_string()];
     if optional_bool(arguments, "raw")?.unwrap_or(false) {
         args.push("--raw".to_string());
@@ -2346,35 +2747,23 @@ fn call_read(arguments: &Value) -> Result<Value, ProtocolError> {
     if let Some(url) = optional_string(arguments, "url")? {
         args.push(url);
     }
-    call_cli_tool(arguments, args, None)
+    Ok(args)
+}
+
+fn call_read(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, read_command_args(arguments)?, None)
 }
 
 fn call_snapshot(arguments: &Value) -> Result<Value, ProtocolError> {
-    let mut args = vec!["snapshot".to_string()];
-    if optional_bool(arguments, "interactive")?.unwrap_or(true) {
-        args.push("-i".to_string());
-    }
-    if optional_bool(arguments, "compact")?.unwrap_or(false) {
-        args.push("-c".to_string());
-    }
-    if optional_bool(arguments, "includeUrls")?.unwrap_or(false) {
-        args.push("-u".to_string());
-    }
-    if let Some(depth) = optional_u64(arguments, "depth")? {
-        args.push("-d".to_string());
-        args.push(depth.to_string());
-    }
-    if let Some(selector) = optional_string(arguments, "selector")? {
-        args.push("-s".to_string());
-        args.push(selector);
-    }
-
-    call_cli_tool(arguments, args, None)
+    call_cli_tool(arguments, snapshot_command_args(arguments)?, None)
 }
 
 fn call_simple_selector(arguments: &Value, command: &str) -> Result<Value, ProtocolError> {
-    let selector = required_string(arguments, "selector")?;
-    call_cli_tool(arguments, vec![command.to_string(), selector], None)
+    call_cli_tool(
+        arguments,
+        simple_selector_command_args(command, arguments)?,
+        None,
+    )
 }
 
 fn click_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
@@ -2390,13 +2779,17 @@ fn call_click(arguments: &Value) -> Result<Value, ProtocolError> {
     call_cli_tool(arguments, click_command_args(arguments)?, None)
 }
 
-fn call_fill(arguments: &Value) -> Result<Value, ProtocolError> {
+fn fill_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let selector = required_string(arguments, "selector")?;
     let text = required_string(arguments, "text")?;
-    call_cli_tool(arguments, vec!["fill".to_string(), selector, text], None)
+    Ok(vec!["fill".to_string(), selector, text])
 }
 
-fn call_type(arguments: &Value) -> Result<Value, ProtocolError> {
+fn call_fill(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, fill_command_args(arguments)?, None)
+}
+
+fn type_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let selector = required_string(arguments, "selector")?;
     let text = required_string(arguments, "text")?;
     let mut args = vec!["type".to_string(), selector, text];
@@ -2407,47 +2800,62 @@ fn call_type(arguments: &Value) -> Result<Value, ProtocolError> {
         args.push("--delay".to_string());
         args.push(delay.to_string());
     }
-    call_cli_tool(arguments, args, None)
+    Ok(args)
+}
+
+fn call_type(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, type_command_args(arguments)?, None)
 }
 
 fn call_press(arguments: &Value) -> Result<Value, ProtocolError> {
-    let key = required_string(arguments, "key")?;
-    call_cli_tool(arguments, vec!["press".to_string(), key], None)
+    call_cli_tool(arguments, press_command_args(arguments)?, None)
+}
+
+fn drag_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
+    let source = required_string(arguments, "source")?;
+    let target = required_string(arguments, "target")?;
+    Ok(vec!["drag".to_string(), source, target])
 }
 
 fn call_drag(arguments: &Value) -> Result<Value, ProtocolError> {
-    let source = required_string(arguments, "source")?;
-    let target = required_string(arguments, "target")?;
-    call_cli_tool(arguments, vec!["drag".to_string(), source, target], None)
+    call_cli_tool(arguments, drag_command_args(arguments)?, None)
 }
 
-fn call_upload(arguments: &Value) -> Result<Value, ProtocolError> {
+fn upload_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let selector = required_string(arguments, "selector")?;
     let files = required_string_array(arguments, "files")?;
     let mut args = vec!["upload".to_string(), selector];
     args.extend(files);
-    call_cli_tool(arguments, args, None)
+    Ok(args)
+}
+
+fn call_upload(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, upload_command_args(arguments)?, None)
+}
+
+fn download_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
+    let selector = required_string(arguments, "selector")?;
+    let path = required_string(arguments, "path")?;
+    Ok(vec!["download".to_string(), selector, path])
 }
 
 fn call_download(arguments: &Value) -> Result<Value, ProtocolError> {
-    let selector = required_string(arguments, "selector")?;
-    let path = required_string(arguments, "path")?;
-    call_cli_tool(
-        arguments,
-        vec!["download".to_string(), selector, path],
-        None,
-    )
+    call_cli_tool(arguments, download_command_args(arguments)?, None)
 }
 
-fn call_select(arguments: &Value) -> Result<Value, ProtocolError> {
+fn select_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let selector = required_string(arguments, "selector")?;
     let values = required_string_array(arguments, "values")?;
     let mut args = vec!["select".to_string(), selector];
     args.extend(values);
-    call_cli_tool(arguments, args, None)
+    Ok(args)
 }
 
-fn call_scroll(arguments: &Value) -> Result<Value, ProtocolError> {
+fn call_select(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, select_command_args(arguments)?, None)
+}
+
+fn scroll_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let direction = optional_string(arguments, "direction")?.unwrap_or_else(|| "down".to_string());
     let amount = optional_i64(arguments, "amount")?.unwrap_or(300);
     let mut args = vec!["scroll".to_string(), direction, amount.to_string()];
@@ -2455,19 +2863,27 @@ fn call_scroll(arguments: &Value) -> Result<Value, ProtocolError> {
         args.push("--selector".to_string());
         args.push(selector);
     }
-    call_cli_tool(arguments, args, None)
+    Ok(args)
+}
+
+fn call_scroll(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, scroll_command_args(arguments)?, None)
+}
+
+fn wait_ms_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
+    let ms = required_u64(arguments, "ms")?;
+    Ok(vec!["wait".to_string(), ms.to_string()])
 }
 
 fn call_wait_ms(arguments: &Value) -> Result<Value, ProtocolError> {
-    let ms = required_u64(arguments, "ms")?;
-    call_cli_tool(arguments, vec!["wait".to_string(), ms.to_string()], None)
+    call_cli_tool(arguments, wait_ms_command_args(arguments)?, None)
 }
 
-fn call_wait_flag(
-    arguments: &Value,
+fn wait_flag_command_args(
     flag: Option<&str>,
+    arguments: &Value,
     value_key: &str,
-) -> Result<Value, ProtocolError> {
+) -> Result<Vec<String>, ProtocolError> {
     let value = required_string(arguments, value_key)?;
     let mut args = vec!["wait".to_string()];
     if let Some(flag) = flag {
@@ -2480,10 +2896,22 @@ fn call_wait_flag(
         args.push("--timeout".to_string());
         args.push(timeout.to_string());
     }
-    call_cli_tool(arguments, args, None)
+    Ok(args)
 }
 
-fn call_wait_download(arguments: &Value) -> Result<Value, ProtocolError> {
+fn call_wait_flag(
+    arguments: &Value,
+    flag: Option<&str>,
+    value_key: &str,
+) -> Result<Value, ProtocolError> {
+    call_cli_tool(
+        arguments,
+        wait_flag_command_args(flag, arguments, value_key)?,
+        None,
+    )
+}
+
+fn wait_download_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let mut args = vec!["wait".to_string(), "--download".to_string()];
     if let Some(path) = optional_string(arguments, "path")? {
         args.push(path);
@@ -2492,10 +2920,14 @@ fn call_wait_download(arguments: &Value) -> Result<Value, ProtocolError> {
         args.push("--timeout".to_string());
         args.push(timeout.to_string());
     }
-    call_cli_tool(arguments, args, None)
+    Ok(args)
 }
 
-fn call_screenshot(arguments: &Value) -> Result<Value, ProtocolError> {
+fn call_wait_download(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, wait_download_command_args(arguments)?, None)
+}
+
+fn screenshot_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let mut args = Vec::new();
     if optional_bool(arguments, "annotate")?.unwrap_or(false) {
         args.push("--annotate".to_string());
@@ -2523,38 +2955,51 @@ fn call_screenshot(arguments: &Value) -> Result<Value, ProtocolError> {
     if optional_bool(arguments, "fullPage")?.unwrap_or(false) {
         args.push("--full".to_string());
     }
-    call_cli_tool(arguments, args, None)
+    Ok(args)
+}
+
+fn call_screenshot(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, screenshot_command_args(arguments)?, None)
+}
+
+fn get_selector_command_args(arguments: &Value, what: &str) -> Result<Vec<String>, ProtocolError> {
+    let selector = required_string(arguments, "selector")?;
+    Ok(vec!["get".to_string(), what.to_string(), selector])
 }
 
 fn call_get_selector(arguments: &Value, what: &str) -> Result<Value, ProtocolError> {
-    let selector = required_string(arguments, "selector")?;
     call_cli_tool(
         arguments,
-        vec!["get".to_string(), what.to_string(), selector],
+        get_selector_command_args(arguments, what)?,
         None,
     )
+}
+
+fn get_attr_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
+    let selector = required_string(arguments, "selector")?;
+    let name = required_string(arguments, "name")?;
+    Ok(vec![
+        "get".to_string(),
+        "attr".to_string(),
+        selector,
+        name,
+    ])
 }
 
 fn call_get_attr(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, get_attr_command_args(arguments)?, None)
+}
+
+fn is_command_args(arguments: &Value, what: &str) -> Result<Vec<String>, ProtocolError> {
     let selector = required_string(arguments, "selector")?;
-    let name = required_string(arguments, "name")?;
-    call_cli_tool(
-        arguments,
-        vec!["get".to_string(), "attr".to_string(), selector, name],
-        None,
-    )
+    Ok(vec!["is".to_string(), what.to_string(), selector])
 }
 
 fn call_is(arguments: &Value, what: &str) -> Result<Value, ProtocolError> {
-    let selector = required_string(arguments, "selector")?;
-    call_cli_tool(
-        arguments,
-        vec!["is".to_string(), what.to_string(), selector],
-        None,
-    )
+    call_cli_tool(arguments, is_command_args(arguments, what)?, None)
 }
 
-fn call_find(arguments: &Value) -> Result<Value, ProtocolError> {
+fn find_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let locator = required_string(arguments, "locator")?;
     let value = required_string(arguments, "value")?;
     let mut args = vec!["find".to_string(), locator.clone()];
@@ -2582,38 +3027,57 @@ fn call_find(arguments: &Value) -> Result<Value, ProtocolError> {
     if exact {
         args.push("--exact".to_string());
     }
-    call_cli_tool(arguments, args, None)
+    Ok(args)
+}
+
+fn call_find(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, find_command_args(arguments)?, None)
+}
+
+fn mouse_move_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
+    let x = required_number_string(arguments, "x")?;
+    let y = required_number_string(arguments, "y")?;
+    Ok(vec!["mouse".to_string(), "move".to_string(), x, y])
 }
 
 fn call_mouse_move(arguments: &Value) -> Result<Value, ProtocolError> {
-    let x = required_number_string(arguments, "x")?;
-    let y = required_number_string(arguments, "y")?;
-    call_cli_tool(
-        arguments,
-        vec!["mouse".to_string(), "move".to_string(), x, y],
-        None,
-    )
+    call_cli_tool(arguments, mouse_move_command_args(arguments)?, None)
 }
 
-fn call_mouse_button(arguments: &Value, action: &str) -> Result<Value, ProtocolError> {
+fn mouse_button_command_args(
+    arguments: &Value,
+    action: &str,
+) -> Result<Vec<String>, ProtocolError> {
     let mut args = vec!["mouse".to_string(), action.to_string()];
     if let Some(button) = optional_string(arguments, "button")? {
         args.push(button);
     }
-    call_cli_tool(arguments, args, None)
+    Ok(args)
 }
 
-fn call_mouse_wheel(arguments: &Value) -> Result<Value, ProtocolError> {
+fn call_mouse_button(arguments: &Value, action: &str) -> Result<Value, ProtocolError> {
+    call_cli_tool(
+        arguments,
+        mouse_button_command_args(arguments, action)?,
+        None,
+    )
+}
+
+fn mouse_wheel_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let dy = required_number_string(arguments, "dy")?;
     let dx = optional_number_string(arguments, "dx")?;
     let mut args = vec!["mouse".to_string(), "wheel".to_string(), dy];
     if let Some(dx) = dx {
         args.push(dx);
     }
-    call_cli_tool(arguments, args, None)
+    Ok(args)
 }
 
-fn call_set_viewport(arguments: &Value) -> Result<Value, ProtocolError> {
+fn call_mouse_wheel(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, mouse_wheel_command_args(arguments)?, None)
+}
+
+fn set_viewport_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let width = required_u64(arguments, "width")?;
     let height = required_u64(arguments, "height")?;
     let mut args = vec![
@@ -2625,64 +3089,85 @@ fn call_set_viewport(arguments: &Value) -> Result<Value, ProtocolError> {
     if let Some(scale) = optional_number_string(arguments, "scale")? {
         args.push(scale);
     }
-    call_cli_tool(arguments, args, None)
+    Ok(args)
+}
+
+fn call_set_viewport(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, set_viewport_command_args(arguments)?, None)
+}
+
+fn set_geo_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
+    let latitude = required_number_string(arguments, "latitude")?;
+    let longitude = required_number_string(arguments, "longitude")?;
+    Ok(vec![
+        "set".to_string(),
+        "geo".to_string(),
+        latitude,
+        longitude,
+    ])
 }
 
 fn call_set_geo(arguments: &Value) -> Result<Value, ProtocolError> {
-    let latitude = required_number_string(arguments, "latitude")?;
-    let longitude = required_number_string(arguments, "longitude")?;
-    call_cli_tool(
-        arguments,
-        vec!["set".to_string(), "geo".to_string(), latitude, longitude],
-        None,
-    )
+    call_cli_tool(arguments, set_geo_command_args(arguments)?, None)
+}
+
+fn set_bool_command_args(
+    setting: &str,
+    arguments: &Value,
+    key: &str,
+) -> Result<Vec<String>, ProtocolError> {
+    let enabled = optional_bool(arguments, key)?.unwrap_or(true);
+    Ok(vec![
+        "set".to_string(),
+        setting.to_string(),
+        if enabled { "on" } else { "off" }.to_string(),
+    ])
 }
 
 fn call_set_bool(arguments: &Value, setting: &str, key: &str) -> Result<Value, ProtocolError> {
-    let enabled = optional_bool(arguments, key)?.unwrap_or(true);
     call_cli_tool(
         arguments,
-        vec![
-            "set".to_string(),
-            setting.to_string(),
-            if enabled { "on" } else { "off" }.to_string(),
-        ],
+        set_bool_command_args(setting, arguments, key)?,
         None,
     )
 }
 
-fn call_set_headers(arguments: &Value) -> Result<Value, ProtocolError> {
+fn set_headers_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let headers = optional_value(arguments, "headers")?
         .ok_or_else(|| ProtocolError::invalid_params("headers must be an object"))?;
     let headers_json = serde_json::to_string(headers)
         .map_err(|e| ProtocolError::invalid_params(format!("headers encode error: {}", e)))?;
-    call_cli_tool(
-        arguments,
-        vec!["set".to_string(), "headers".to_string(), headers_json],
-        None,
-    )
+    Ok(vec![
+        "set".to_string(),
+        "headers".to_string(),
+        headers_json,
+    ])
+}
+
+fn call_set_headers(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, set_headers_command_args(arguments)?, None)
+}
+
+fn set_credentials_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
+    let username = required_string(arguments, "username")?;
+    let password = required_string(arguments, "password")?;
+    Ok(vec![
+        "set".to_string(),
+        "credentials".to_string(),
+        username,
+        password,
+    ])
 }
 
 fn call_set_credentials(arguments: &Value) -> Result<Value, ProtocolError> {
-    let username = required_string(arguments, "username")?;
-    let password = required_string(arguments, "password")?;
-    call_cli_tool(
-        arguments,
-        vec![
-            "set".to_string(),
-            "credentials".to_string(),
-            username,
-            password,
-        ],
-        None,
-    )
+    call_cli_tool(arguments, set_credentials_command_args(arguments)?, None)
 }
 
 fn call_set_media(arguments: &Value) -> Result<Value, ProtocolError> {
-    call_cli_tool(arguments, set_media_args(arguments)?, None)
+    call_cli_tool(arguments, set_media_command_args(arguments)?, None)
 }
 
-fn set_media_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
+fn set_media_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let mut args = vec!["set".to_string(), "media".to_string()];
     if let Some(color_scheme) = optional_string(arguments, "colorScheme")? {
         match color_scheme.as_str() {
@@ -2709,7 +3194,7 @@ fn set_media_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     Ok(args)
 }
 
-fn call_network_route(arguments: &Value) -> Result<Value, ProtocolError> {
+fn network_route_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let url = required_string(arguments, "url")?;
     let mut args = vec!["network".to_string(), "route".to_string(), url];
     if optional_bool(arguments, "abort")?.unwrap_or(false) {
@@ -2723,10 +3208,14 @@ fn call_network_route(arguments: &Value) -> Result<Value, ProtocolError> {
         args.push("--resource-type".to_string());
         args.push(resource_type);
     }
-    call_cli_tool(arguments, args, None)
+    Ok(args)
 }
 
-fn call_network_requests(arguments: &Value) -> Result<Value, ProtocolError> {
+fn call_network_route(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, network_route_command_args(arguments)?, None)
+}
+
+fn network_requests_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let mut args = vec!["network".to_string(), "requests".to_string()];
     if optional_bool(arguments, "clear")?.unwrap_or(false) {
         args.push("--clear".to_string());
@@ -2742,45 +3231,57 @@ fn call_network_requests(arguments: &Value) -> Result<Value, ProtocolError> {
             args.push(value);
         }
     }
-    call_cli_tool(arguments, args, None)
+    Ok(args)
 }
 
-fn call_storage_get(arguments: &Value) -> Result<Value, ProtocolError> {
+fn call_network_requests(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, network_requests_command_args(arguments)?, None)
+}
+
+fn storage_get_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let storage_type = required_string(arguments, "storageType")?;
     let mut args = vec!["storage".to_string(), storage_type, "get".to_string()];
     if let Some(key) = optional_string(arguments, "key")? {
         args.push(key);
     }
-    call_cli_tool(arguments, args, None)
+    Ok(args)
 }
 
-fn call_storage_set(arguments: &Value) -> Result<Value, ProtocolError> {
+fn call_storage_get(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, storage_get_command_args(arguments)?, None)
+}
+
+fn storage_set_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let storage_type = required_string(arguments, "storageType")?;
     let key = required_string(arguments, "key")?;
     let value = required_string(arguments, "value")?;
-    call_cli_tool(
-        arguments,
-        vec![
-            "storage".to_string(),
-            storage_type,
-            "set".to_string(),
-            key,
-            value,
-        ],
-        None,
-    )
+    Ok(vec![
+        "storage".to_string(),
+        storage_type,
+        "set".to_string(),
+        key,
+        value,
+    ])
+}
+
+fn call_storage_set(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, storage_set_command_args(arguments)?, None)
+}
+
+fn storage_clear_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
+    let storage_type = required_string(arguments, "storageType")?;
+    Ok(vec![
+        "storage".to_string(),
+        storage_type,
+        "clear".to_string(),
+    ])
 }
 
 fn call_storage_clear(arguments: &Value) -> Result<Value, ProtocolError> {
-    let storage_type = required_string(arguments, "storageType")?;
-    call_cli_tool(
-        arguments,
-        vec!["storage".to_string(), storage_type, "clear".to_string()],
-        None,
-    )
+    call_cli_tool(arguments, storage_clear_command_args(arguments)?, None)
 }
 
-fn call_cookies_set(arguments: &Value) -> Result<Value, ProtocolError> {
+fn cookies_set_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let name = required_string(arguments, "name")?;
     let value = required_string(arguments, "value")?;
     let mut args = vec!["cookies".to_string(), "set".to_string(), name, value];
@@ -2805,10 +3306,14 @@ fn call_cookies_set(arguments: &Value) -> Result<Value, ProtocolError> {
     if optional_bool(arguments, "secure")?.unwrap_or(false) {
         args.push("--secure".to_string());
     }
-    call_cli_tool(arguments, args, None)
+    Ok(args)
 }
 
-fn call_cookies_set_curl(arguments: &Value) -> Result<Value, ProtocolError> {
+fn call_cookies_set(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, cookies_set_command_args(arguments)?, None)
+}
+
+fn cookies_set_curl_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let file = required_string(arguments, "file")?;
     let mut args = vec![
         "cookies".to_string(),
@@ -2824,10 +3329,14 @@ fn call_cookies_set_curl(arguments: &Value) -> Result<Value, ProtocolError> {
         args.push("--url".to_string());
         args.push(url);
     }
-    call_cli_tool(arguments, args, None)
+    Ok(args)
 }
 
-fn call_tab_new(arguments: &Value) -> Result<Value, ProtocolError> {
+fn call_cookies_set_curl(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, cookies_set_curl_command_args(arguments)?, None)
+}
+
+fn tab_new_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let mut args = vec!["tab".to_string(), "new".to_string()];
     if let Some(url) = optional_string(arguments, "url")? {
         args.push(url);
@@ -2836,36 +3345,57 @@ fn call_tab_new(arguments: &Value) -> Result<Value, ProtocolError> {
         args.push("--label".to_string());
         args.push(label);
     }
-    call_cli_tool(arguments, args, None)
+    Ok(args)
 }
 
-fn call_profiler_start(arguments: &Value) -> Result<Value, ProtocolError> {
+fn call_tab_new(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, tab_new_command_args(arguments)?, None)
+}
+
+fn profiler_start_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let mut args = vec!["profiler".to_string(), "start".to_string()];
     if let Some(categories) = optional_string(arguments, "categories")? {
         args.push("--categories".to_string());
         args.push(categories);
     }
-    call_cli_tool(arguments, args, None)
+    Ok(args)
 }
 
-fn call_record_start(arguments: &Value, action: &str) -> Result<Value, ProtocolError> {
+fn call_profiler_start(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, profiler_start_command_args(arguments)?, None)
+}
+
+fn record_start_command_args(
+    arguments: &Value,
+    action: &str,
+) -> Result<Vec<String>, ProtocolError> {
     let path = required_string(arguments, "path")?;
     let mut args = vec!["record".to_string(), action.to_string(), path];
     if let Some(url) = optional_string(arguments, "url")? {
         args.push(url);
     }
-    call_cli_tool(arguments, args, None)
+    Ok(args)
 }
 
-fn call_clearable(arguments: &Value, command: &str) -> Result<Value, ProtocolError> {
+fn call_record_start(arguments: &Value, action: &str) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, record_start_command_args(arguments, action)?, None)
+}
+
+fn clearable_command_args(command: &str, arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let mut args = vec![command.to_string()];
     if optional_bool(arguments, "clear")?.unwrap_or(false) {
         args.push("--clear".to_string());
     }
-    call_cli_tool(arguments, args, None)
+    Ok(args)
 }
 
-fn call_auth_save(arguments: &Value) -> Result<Value, ProtocolError> {
+fn call_clearable(arguments: &Value, command: &str) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, clearable_command_args(command, arguments)?, None)
+}
+
+fn auth_save_command_plan(
+    arguments: &Value,
+) -> Result<(Vec<String>, Option<String>), ProtocolError> {
     let name = required_string(arguments, "name")?;
     let url = required_string(arguments, "url")?;
     let username = required_string(arguments, "username")?;
@@ -2889,10 +3419,15 @@ fn call_auth_save(arguments: &Value) -> Result<Value, ProtocolError> {
         }
     }
     args.push("--password-stdin".to_string());
-    call_cli_tool(arguments, args, Some(password))
+    Ok((args, Some(password)))
 }
 
-fn call_state_clear(arguments: &Value) -> Result<Value, ProtocolError> {
+fn call_auth_save(arguments: &Value) -> Result<Value, ProtocolError> {
+    let (args, stdin) = auth_save_command_plan(arguments)?;
+    call_cli_tool(arguments, args, stdin)
+}
+
+fn state_clear_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let mut args = vec!["state".to_string(), "clear".to_string()];
     if optional_bool(arguments, "all")?.unwrap_or(false) {
         args.push("--all".to_string());
@@ -2900,44 +3435,44 @@ fn call_state_clear(arguments: &Value) -> Result<Value, ProtocolError> {
     if let Some(name) = optional_string(arguments, "name")? {
         args.push(name);
     }
-    call_cli_tool(arguments, args, None)
+    Ok(args)
+}
+
+fn call_state_clear(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, state_clear_command_args(arguments)?, None)
+}
+
+fn state_clean_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
+    let days = required_u64(arguments, "olderThanDays")?;
+    Ok(vec![
+        "state".to_string(),
+        "clean".to_string(),
+        "--older-than".to_string(),
+        days.to_string(),
+    ])
 }
 
 fn call_state_clean(arguments: &Value) -> Result<Value, ProtocolError> {
-    let days = required_u64(arguments, "olderThanDays")?;
-    call_cli_tool(
-        arguments,
-        vec![
-            "state".to_string(),
-            "clean".to_string(),
-            "--older-than".to_string(),
-            days.to_string(),
-        ],
-        None,
-    )
+    call_cli_tool(arguments, state_clean_command_args(arguments)?, None)
+}
+
+fn state_rename_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
+    let old_name = required_string(arguments, "oldName")?;
+    let new_name = required_string(arguments, "newName")?;
+    Ok(vec![
+        "state".to_string(),
+        "rename".to_string(),
+        old_name,
+        new_name,
+    ])
 }
 
 fn call_state_rename(arguments: &Value) -> Result<Value, ProtocolError> {
-    let old_name = required_string(arguments, "oldName")?;
-    let new_name = required_string(arguments, "newName")?;
-    call_cli_tool(
-        arguments,
-        vec![
-            "state".to_string(),
-            "rename".to_string(),
-            old_name,
-            new_name,
-        ],
-        None,
-    )
+    call_cli_tool(arguments, state_rename_command_args(arguments)?, None)
 }
 
-fn call_session_id(arguments: &Value) -> Result<Value, ProtocolError> {
-    let mut args = vec![
-        "session".to_string(),
-        "id".to_string(),
-        "--json".to_string(),
-    ];
+fn session_id_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
+    let mut args = vec!["session".to_string(), "id".to_string()];
     if let Some(scope) = optional_string(arguments, "scope")? {
         args.push("--scope".to_string());
         args.push(scope);
@@ -2946,25 +3481,38 @@ fn call_session_id(arguments: &Value) -> Result<Value, ProtocolError> {
         args.push("--prefix".to_string());
         args.push(prefix);
     }
+    Ok(args)
+}
+
+fn call_session_id(arguments: &Value) -> Result<Value, ProtocolError> {
+    let mut args = session_id_command_args(arguments)?;
+    args.push("--json".to_string());
     call_cli_tool(arguments, args, None)
 }
 
-fn call_swipe(arguments: &Value) -> Result<Value, ProtocolError> {
+fn swipe_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let direction = required_string(arguments, "direction")?;
     let mut args = vec!["swipe".to_string(), direction];
     if let Some(amount) = optional_u64(arguments, "amount")? {
         args.push(amount.to_string());
     }
-    call_cli_tool(arguments, args, None)
+    Ok(args)
+}
+
+fn call_swipe(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, swipe_command_args(arguments)?, None)
+}
+
+fn device_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
+    let action = optional_string(arguments, "action")?.unwrap_or_else(|| "list".to_string());
+    Ok(vec!["device".to_string(), action])
 }
 
 fn call_device(arguments: &Value) -> Result<Value, ProtocolError> {
-    let action = optional_string(arguments, "action")?.unwrap_or_else(|| "list".to_string());
-    let args = vec!["device".to_string(), action];
-    call_cli_tool(arguments, args, None)
+    call_cli_tool(arguments, device_command_args(arguments)?, None)
 }
 
-fn call_diff_snapshot(arguments: &Value) -> Result<Value, ProtocolError> {
+fn diff_snapshot_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let mut args = vec!["diff".to_string(), "snapshot".to_string()];
     if let Some(baseline) = optional_string(arguments, "baseline")? {
         args.push("--baseline".to_string());
@@ -2981,10 +3529,14 @@ fn call_diff_snapshot(arguments: &Value) -> Result<Value, ProtocolError> {
         args.push("--depth".to_string());
         args.push(depth.to_string());
     }
-    call_cli_tool(arguments, args, None)
+    Ok(args)
 }
 
-fn call_diff_screenshot(arguments: &Value) -> Result<Value, ProtocolError> {
+fn call_diff_snapshot(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, diff_snapshot_command_args(arguments)?, None)
+}
+
+fn diff_screenshot_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let mut args = vec!["diff".to_string(), "screenshot".to_string()];
     for (key, flag) in [
         ("baseline", "--baseline"),
@@ -3003,10 +3555,14 @@ fn call_diff_screenshot(arguments: &Value) -> Result<Value, ProtocolError> {
     if optional_bool(arguments, "fullPage")?.unwrap_or(false) {
         args.push("--full".to_string());
     }
-    call_cli_tool(arguments, args, None)
+    Ok(args)
 }
 
-fn call_diff_url(arguments: &Value) -> Result<Value, ProtocolError> {
+fn call_diff_screenshot(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, diff_screenshot_command_args(arguments)?, None)
+}
+
+fn diff_url_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let url1 = required_string(arguments, "url1")?;
     let url2 = required_string(arguments, "url2")?;
     let mut args = vec!["diff".to_string(), "url".to_string(), url1, url2];
@@ -3031,10 +3587,14 @@ fn call_diff_url(arguments: &Value) -> Result<Value, ProtocolError> {
         args.push("--depth".to_string());
         args.push(depth.to_string());
     }
-    call_cli_tool(arguments, args, None)
+    Ok(args)
 }
 
-fn call_batch(arguments: &Value) -> Result<Value, ProtocolError> {
+fn call_diff_url(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, diff_url_command_args(arguments)?, None)
+}
+
+fn batch_command_plan(arguments: &Value) -> Result<(Vec<String>, Option<String>), ProtocolError> {
     let commands_value = optional_value(arguments, "commands")?
         .ok_or_else(|| ProtocolError::invalid_params("commands must be an array"))?;
     let commands = commands_value
@@ -3066,49 +3626,74 @@ fn call_batch(arguments: &Value) -> Result<Value, ProtocolError> {
     }
     let stdin = serde_json::to_string(&parsed_commands)
         .map_err(|e| ProtocolError::invalid_params(format!("commands encode error: {}", e)))?;
-    call_cli_tool(arguments, args, Some(stdin))
+    Ok((args, Some(stdin)))
+}
+
+fn call_batch(arguments: &Value) -> Result<Value, ProtocolError> {
+    let (args, stdin) = batch_command_plan(arguments)?;
+    call_cli_tool(arguments, args, stdin)
+}
+
+fn react_tree_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
+    let mut args = vec!["react".to_string(), "tree".to_string()];
+    append_react_raw_json_arg(arguments, &mut args)?;
+    Ok(args)
 }
 
 fn call_react_tree(arguments: &Value) -> Result<Value, ProtocolError> {
-    let mut args = vec!["react".to_string(), "tree".to_string()];
-    append_react_raw_json_arg(arguments, &mut args)?;
-    call_cli_tool(arguments, args, None)
+    call_cli_tool(arguments, react_tree_command_args(arguments)?, None)
 }
 
-fn call_react_inspect(arguments: &Value) -> Result<Value, ProtocolError> {
+fn react_inspect_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let id = required_u64(arguments, "id")?;
     let mut args = vec!["react".to_string(), "inspect".to_string(), id.to_string()];
     append_react_raw_json_arg(arguments, &mut args)?;
-    call_cli_tool(arguments, args, None)
+    Ok(args)
 }
 
-fn call_react_renders_start(arguments: &Value) -> Result<Value, ProtocolError> {
+fn call_react_inspect(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, react_inspect_command_args(arguments)?, None)
+}
+
+fn react_renders_start_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let mut args = vec![
         "react".to_string(),
         "renders".to_string(),
         "start".to_string(),
     ];
     append_react_raw_json_arg(arguments, &mut args)?;
-    call_cli_tool(arguments, args, None)
+    Ok(args)
 }
 
-fn call_react_renders_stop(arguments: &Value) -> Result<Value, ProtocolError> {
+fn call_react_renders_start(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, react_renders_start_command_args(arguments)?, None)
+}
+
+fn react_renders_stop_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let mut args = vec![
         "react".to_string(),
         "renders".to_string(),
         "stop".to_string(),
     ];
     append_react_raw_json_arg(arguments, &mut args)?;
-    call_cli_tool(arguments, args, None)
+    Ok(args)
 }
 
-fn call_react_suspense(arguments: &Value) -> Result<Value, ProtocolError> {
+fn call_react_renders_stop(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, react_renders_stop_command_args(arguments)?, None)
+}
+
+fn react_suspense_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let mut args = vec!["react".to_string(), "suspense".to_string()];
     if optional_bool(arguments, "onlyDynamic")?.unwrap_or(false) {
         args.push("--only-dynamic".to_string());
     }
     append_react_raw_json_arg(arguments, &mut args)?;
-    call_cli_tool(arguments, args, None)
+    Ok(args)
+}
+
+fn call_react_suspense(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, react_suspense_command_args(arguments)?, None)
 }
 
 fn append_react_raw_json_arg(
@@ -3121,7 +3706,7 @@ fn append_react_raw_json_arg(
     Ok(())
 }
 
-fn call_vitals(arguments: &Value) -> Result<Value, ProtocolError> {
+fn vitals_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let mut args = vec!["vitals".to_string()];
     if optional_bool(arguments, "json")?.unwrap_or(false) {
         args.push("--json".to_string());
@@ -3129,19 +3714,27 @@ fn call_vitals(arguments: &Value) -> Result<Value, ProtocolError> {
     if let Some(url) = optional_string(arguments, "url")? {
         args.push(url);
     }
-    call_cli_tool(arguments, args, None)
+    Ok(args)
 }
 
-fn call_stream_enable(arguments: &Value) -> Result<Value, ProtocolError> {
+fn call_vitals(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, vitals_command_args(arguments)?, None)
+}
+
+fn stream_enable_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let mut args = vec!["stream".to_string(), "enable".to_string()];
     if let Some(port) = optional_u64(arguments, "port")? {
         args.push("--port".to_string());
         args.push(port.to_string());
     }
-    call_cli_tool(arguments, args, None)
+    Ok(args)
 }
 
-fn call_skills_get(arguments: &Value) -> Result<Value, ProtocolError> {
+fn call_stream_enable(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, stream_enable_command_args(arguments)?, None)
+}
+
+fn skills_get_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let mut args = vec!["skills".to_string(), "get".to_string()];
     if optional_bool(arguments, "all")?.unwrap_or(false) {
         args.push("--all".to_string());
@@ -3152,7 +3745,11 @@ fn call_skills_get(arguments: &Value) -> Result<Value, ProtocolError> {
     if optional_bool(arguments, "full")?.unwrap_or(false) {
         args.push("--full".to_string());
     }
-    call_cli_tool(arguments, args, None)
+    Ok(args)
+}
+
+fn call_skills_get(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, skills_get_command_args(arguments)?, None)
 }
 
 fn call_plugin_add(arguments: &Value) -> Result<Value, ProtocolError> {
@@ -3198,7 +3795,7 @@ fn plugin_run_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     Ok(args)
 }
 
-fn call_doctor(arguments: &Value) -> Result<Value, ProtocolError> {
+fn doctor_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let mut args = vec!["doctor".to_string()];
     for (key, flag) in [
         ("offline", "--offline"),
@@ -3209,27 +3806,39 @@ fn call_doctor(arguments: &Value) -> Result<Value, ProtocolError> {
             args.push(flag.to_string());
         }
     }
-    call_cli_tool(arguments, args, None)
+    Ok(args)
 }
 
-fn call_dashboard_start(arguments: &Value) -> Result<Value, ProtocolError> {
+fn call_doctor(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, doctor_command_args(arguments)?, None)
+}
+
+fn dashboard_start_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let mut args = vec!["dashboard".to_string(), "start".to_string()];
     if let Some(port) = optional_u64(arguments, "port")? {
         args.push("--port".to_string());
         args.push(port.to_string());
     }
-    call_cli_tool(arguments, args, None)
+    Ok(args)
 }
 
-fn call_install(arguments: &Value) -> Result<Value, ProtocolError> {
+fn call_dashboard_start(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, dashboard_start_command_args(arguments)?, None)
+}
+
+fn install_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let mut args = vec!["install".to_string()];
     if optional_bool(arguments, "withDeps")?.unwrap_or(false) {
         args.push("--with-deps".to_string());
     }
-    call_cli_tool(arguments, args, None)
+    Ok(args)
 }
 
-fn call_chat(arguments: &Value) -> Result<Value, ProtocolError> {
+fn call_install(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, install_command_args(arguments)?, None)
+}
+
+fn chat_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let message = required_string(arguments, "message")?;
     let mut args = Vec::new();
     if let Some(model) = optional_string(arguments, "model")? {
@@ -3244,24 +3853,32 @@ fn call_chat(arguments: &Value) -> Result<Value, ProtocolError> {
     }
     args.push("chat".to_string());
     args.push(message);
-    call_cli_tool(arguments, args, None)
+    Ok(args)
+}
+
+fn call_chat(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, chat_command_args(arguments)?, None)
+}
+
+fn eval_command_args(_arguments: &Value) -> Result<Vec<String>, ProtocolError> {
+    Ok(vec!["eval".to_string(), "--stdin".to_string()])
 }
 
 fn call_eval(arguments: &Value) -> Result<Value, ProtocolError> {
     let script = required_string(arguments, "script")?;
-    call_cli_tool(
-        arguments,
-        vec!["eval".to_string(), "--stdin".to_string()],
-        Some(script),
-    )
+    call_cli_tool(arguments, eval_command_args(arguments)?, Some(script))
 }
 
-fn call_close(arguments: &Value) -> Result<Value, ProtocolError> {
+fn close_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let mut args = vec!["close".to_string()];
     if optional_bool(arguments, "all")?.unwrap_or(false) {
         args.push("--all".to_string());
     }
-    call_cli_tool(arguments, args, None)
+    Ok(args)
+}
+
+fn call_close(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, close_command_args(arguments)?, None)
 }
 
 fn validate_arguments_object(arguments: &Value) -> Result<(), ProtocolError> {
@@ -3873,7 +4490,7 @@ mod tests {
 
     #[test]
     fn set_media_args_translate_reduced_motion_for_cli_parser() {
-        let args = set_media_args(&json!({
+        let args = set_media_command_args(&json!({
             "colorScheme": "dark",
             "reducedMotion": "reduce",
         }))
@@ -4030,5 +4647,31 @@ mod tests {
     fn initialize_defaults_to_latest_protocol_version() {
         let result = initialize_result(None, &McpConfig::default());
         assert_eq!(result["protocolVersion"], PROTOCOL_VERSION);
+    }
+
+    #[test]
+    fn tool_name_to_batch_row_maps_press_and_snapshot() {
+        let press = tool_name_to_batch_row(TOOL_PRESS, &json!({ "key": "Meta+o" })).unwrap();
+        assert_eq!(press, vec!["press", "Meta+o"]);
+
+        let snapshot =
+            tool_name_to_batch_row(TOOL_SNAPSHOT, &json!({ "interactive": true })).unwrap();
+        assert_eq!(snapshot, vec!["snapshot", "-i"]);
+    }
+
+    #[test]
+    fn tool_name_to_batch_row_ignores_session_globals() {
+        let row = tool_name_to_batch_row(
+            TOOL_PRESS,
+            &json!({ "key": "Enter", "session": "ignored", "namespace": "ignored" }),
+        )
+        .unwrap();
+        assert_eq!(row, vec!["press", "Enter"]);
+    }
+
+    #[test]
+    fn run_mcp_to_batch_requires_dry_run_flag() {
+        let err = run_mcp_to_batch(&["/tmp/missing.jsonl".into()]).unwrap_err();
+        assert!(err.contains("--dry-run is required"));
     }
 }

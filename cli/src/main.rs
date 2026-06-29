@@ -1016,6 +1016,15 @@ fn main() {
         return;
     }
 
+    // Handle mcp-to-batch dry-run conversion (no daemon; stdout is JSON batch rows).
+    if clean.first().map(|s| s.as_str()) == Some("mcp-to-batch") {
+        if let Err(err) = mcp::run_mcp_to_batch(&clean[1..]) {
+            eprintln!("{} {}", color::error_indicator(), err);
+            exit(1);
+        }
+        return;
+    }
+
     // Handle MCP stdio server mode. This must never share stdout with normal
     // CLI output because stdout is reserved for JSON-RPC protocol messages.
     if clean.first().map(|s| s.as_str()) == Some("mcp") {
